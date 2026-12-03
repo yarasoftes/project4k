@@ -10,6 +10,7 @@ import {
 import { 
   doc, 
   setDoc, 
+  getDoc,
   collection, 
   query, 
   where, 
@@ -20,20 +21,20 @@ import {
   orderBy
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
-// Глобальные переменные для текущего состояния
+// Глобальные переменные
 let currentUser = null;
 let activeChatId = null;
-let unsubscribeMessages = null; // Для отписки от прослушивания сообщений
+let unsubscribeMessages = null;
 
 // ==========================================
-// 1. РЕГИСТРАЦИЯ (с сохранением в базу)
+// 1. РЕГИСТРАЦИЯ
 // ==========================================
 async function registerUser(name, email, password) {
   try {
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const user = userCredential.user;
     
-    // Сохраняем профиль в Firestore
+    // Сохраняем имя в базу данных
     await setDoc(doc(db, "users", user.uid), {
       uid: user.uid,
       name: name,
@@ -41,8 +42,9 @@ async function registerUser(name, email, password) {
       createdAt: serverTimestamp()
     });
 
+    // Отправляем письмо для подтверждения
     await sendEmailVerification(user);
-    alert("Успех! Проверьте почту для подтверждения.");
+    alert("Успех! Проверьте почту для подтверждения. Если письма нет - посмотрите в Спам.");
     return true;
   } catch (error) {
     console.error("Ошибка регистрации:", error.message);
@@ -57,12 +59,15 @@ async function registerUser(name, email, password) {
 async function loginUser(email, password) {
   try {
     const userCredential = await signInWithEmailAndPassword(auth, email, password);
+    
+    // Проверяем подтверждение почты
     if (!userCredential.user.emailVerified) {
-      alert("Подтвердите почту!");
+      alert("Пожалуйста, подтвердите почту перед входом! Проверьте входящие или спам.");
       return false;
     }
     return true;
   } catch (error) {
+    console.error("Ошибка входа:", error.message);
     alert("Неверный email или пароль.");
     return false;
   }
@@ -77,14 +82,14 @@ async function searchUsers(searchTerm) {
   
   try {
     const usersRef = collection(db, "users");
-    // Ищем точное совпадение по email
-    const q = query(usersRef, where("email", "==", searchTerm));
+    // Firestore ищет только точное совпадение по email
+    const q = query(usersRef, where("email", "==", searchTerm.trim()));
     const querySnapshot = await getDocs(q);
     
     resultsBox.innerHTML = '';
     
     if (querySnapshot.empty) {
-      resultsBox.innerHTML = '<div class="empty-state"><p>Никого не нашли</p></div>';
+      resultsBox.innerHTML = '<div class="empty-state"><p>Никого не нашли (вводите точный email)</p></div>';
       return;
     }
 
@@ -113,37 +118,33 @@ async function searchUsers(searchTerm) {
 // 4. СОЗДАНИЕ ЧАТА
 // ==========================================
 async function startChatWithUser(otherUser) {
-  // Создаем уникальный ID чата из двух UID (сортируем, чтобы не было дублей)
   const chatId = [currentUser.uid, otherUser.uid].sort().join("_");
-  
   const chatRef = doc(db, "chats", chatId);
+  
   await setDoc(chatRef, {
     participants: [currentUser.uid, otherUser.uid],
     participantsNames: [currentUser.displayName || "Я", otherUser.name],
     lastMessage: "Чат создан",
     updatedAt: serverTimestamp()
-  }, { merge: true }); // merge:true не перезапишет старые данные
+  }, { merge: true });
 
   closeModal('search-modal');
   openChatWindow(chatId, otherUser.name);
 }
 
 // ==========================================
-// 5. ОТКРЫТИЕ ОКНА ЧАТА И ЗАГРУЗКА СООБЩЕНИЙ
+// 5. ОКНО ЧАТА
 // ==========================================
 function openChatWindow(chatId, chatName) {
   activeChatId = chatId;
   
-  // Меняем интерфейс
   document.getElementById('chat-header').style.display = 'flex';
   document.getElementById('input-row').style.display = 'flex';
   document.getElementById('chat-title').textContent = chatName;
   document.getElementById('messages').innerHTML = '';
 
-  // Отписываемся от старого чата, если было
   if (unsubscribeMessages) unsubscribeMessages();
 
-  // Слушаем сообщения в реальном времени
   const messagesRef = collection(db, "chats", chatId, "messages");
   const q = query(messagesRef, orderBy("createdAt", "asc"));
 
@@ -151,6 +152,11 @@ function openChatWindow(chatId, chatName) {
     const messagesBox = document.getElementById('messages');
     messagesBox.innerHTML = '';
     
+    if (snapshot.empty) {
+       messagesBox.innerHTML = '<div class="chat-empty"><p>Напишите первое сообщение 👋</p></div>';
+       return;
+    }
+
     snapshot.forEach((doc) => {
       const msg = doc.data();
       const isMine = msg.senderId === currentUser.uid;
@@ -166,7 +172,7 @@ function openChatWindow(chatId, chatName) {
 }
 
 // ==========================================
-// 6. ОТПРАВКА СООБЩЕНИЯ
+// 6. ОТПРАВКА СООБЩЕНИЙ
 // ==========================================
 async function sendMessage(text) {
   if (!text || !activeChatId) return;
@@ -178,7 +184,6 @@ async function sendMessage(text) {
       createdAt: serverTimestamp()
     });
 
-    // Обновляем последнее сообщение в самом чате (для списка чатов)
     await setDoc(doc(db, "chats", activeChatId), {
       lastMessage: text,
       updatedAt: serverTimestamp()
@@ -190,14 +195,23 @@ async function sendMessage(text) {
 }
 
 // ==========================================
-// 7. СВЯЗКА С ИНТЕРФЕЙСОМ
+// 7. ВСЯ ЛОГИКА ИНТЕРФЕЙСА (КНОПКИ)
 // ==========================================
 document.addEventListener('DOMContentLoaded', () => {
   
-  // Проверяем, вошел ли пользователь (автоматически при загрузке)
-  onAuthStateChanged(auth, (user) => {
+  // Проверка авторизации при загрузке
+  onAuthStateChanged(auth, async (user) => {
     if (user) {
       currentUser = user;
+      
+      // Подтягиваем имя пользователя из базы
+      const userDoc = await getDoc(doc(db, "users", user.uid));
+      if (userDoc.exists()) {
+        document.getElementById('my-name').textContent = userDoc.data().name;
+        document.getElementById('prof-name').value = userDoc.data().name;
+        document.getElementById('prof-email').value = userDoc.data().email;
+      }
+      
       document.getElementById('auth-screen').style.display = 'none';
       document.getElementById('chat-screen').classList.add('active');
     } else {
@@ -207,7 +221,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Регистрация
+  // --- КНОПКА РЕГИСТРАЦИИ ---
   document.querySelector('#register-form .btn-primary').addEventListener('click', async (e) => {
     e.preventDefault();
     const name = document.getElementById('reg-name').value;
@@ -216,7 +230,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (name && email && pass) await registerUser(name, email, pass);
   });
 
-  // Вход
+  // --- КНОПКА ВХОДА ---
   document.querySelector('#login-form .btn-primary').addEventListener('click', async (e) => {
     e.preventDefault();
     const email = document.getElementById('login-email').value;
@@ -224,21 +238,31 @@ document.addEventListener('DOMContentLoaded', () => {
     if (email && pass) await loginUser(email, pass);
   });
 
-  // Кнопка поиска (открывает модалку)
+  // --- КНОПКА ПОИСКА (ЛУПА) ---
   document.getElementById('open-new-chat-btn').addEventListener('click', () => {
     document.getElementById('user-search').value = '';
     document.getElementById('user-results').innerHTML = '';
-    document.querySelector('.modal#search-modal').classList.add('active');
+    document.getElementById('search-modal').classList.add('active');
   });
 
-  // Поле поиска (при вводе)
+  // Ввод в поиск
   document.getElementById('user-search').addEventListener('input', (e) => {
-    if (e.target.value.length > 3) { // Ищем только если ввели больше 3 символов
+    if (e.target.value.length > 3) {
       searchUsers(e.target.value);
     }
   });
 
-  // Отправка сообщения
+  // --- КНОПКА НАСТРОЕК (ШЕСТЕРЕНКА) ---
+  document.getElementById('open-profile-btn').addEventListener('click', () => {
+    document.getElementById('profile-modal').classList.add('active');
+  });
+
+  // --- КНОПКА СОЗДАНИЯ ГРУППЫ (ПОКА ЗАГЛУШКА) ---
+  document.getElementById('open-new-group-btn').addEventListener('click', () => {
+    alert("Создание групп появится в следующем обновлении! Пока общайтесь 1 на 1.");
+  });
+
+  // --- ОТПРАВКА СООБЩЕНИЯ ---
   document.getElementById('send-btn').addEventListener('click', () => {
     const input = document.getElementById('msg-input');
     sendMessage(input.value);
@@ -255,23 +279,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Закрытие модалок (крестики)
-  document.querySelectorAll('.modal-close').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.target.closest('.modal').classList.remove('active');
-    });
-  });
-
-  // Выход
+  // --- ВЫХОД ИЗ АККАУНТА ---
   document.getElementById('logout-btn').addEventListener('click', async () => {
     await signOut(auth);
     if (unsubscribeMessages) unsubscribeMessages();
     activeChatId = null;
   });
 
+  // --- ЗАКРЫТИЕ ВСЕХ МОДАЛОК (КРЕСТИКИ) ---
+  document.querySelectorAll('.modal-close').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.target.closest('.modal').classList.remove('active');
+    });
+  });
+
 });
 
-// Вспомогательная функция для закрытия модалок
+// Вспомогательная функция для закрытия модалок по клику на фон
 function closeModal(id) {
   document.getElementById(id).classList.remove('active');
 }
