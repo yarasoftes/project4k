@@ -21,7 +21,6 @@ import {
   orderBy
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
-// Глобальные переменные
 let currentUser = null;
 let activeChatId = null;
 let unsubscribeMessages = null;
@@ -34,7 +33,6 @@ async function registerUser(name, email, password) {
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const user = userCredential.user;
     
-    // Сохраняем имя в базу данных
     await setDoc(doc(db, "users", user.uid), {
       uid: user.uid,
       name: name,
@@ -42,9 +40,8 @@ async function registerUser(name, email, password) {
       createdAt: serverTimestamp()
     });
 
-    // Отправляем письмо для подтверждения
     await sendEmailVerification(user);
-    alert("Успех! Проверьте почту для подтверждения. Если письма нет - посмотрите в Спам.");
+    alert("Успех! Проверьте почту (и папку Спам) для подтверждения аккаунта.");
     return true;
   } catch (error) {
     console.error("Ошибка регистрации:", error.message);
@@ -60,11 +57,20 @@ async function loginUser(email, password) {
   try {
     const userCredential = await signInWithEmailAndPassword(auth, email, password);
     
-    // Проверяем подтверждение почты
+    // Проверяем, подтверждена ли почта
     if (!userCredential.user.emailVerified) {
-      alert("Пожалуйста, подтвердите почту перед входом! Проверьте входящие или спам.");
+      alert("Вы не подтвердили почту! Зайдите в свою почту и нажмите на ссылку в письме.");
+      // Разлогиниваем его, чтобы он не сидел в аккаунте без подтверждения
+      await signOut(auth);
       return false;
     }
+    
+    // Обновляем имя на экране
+    const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
+    if (userDoc.exists()) {
+      document.getElementById('my-name').textContent = userDoc.data().name;
+    }
+    
     return true;
   } catch (error) {
     console.error("Ошибка входа:", error.message);
@@ -82,7 +88,6 @@ async function searchUsers(searchTerm) {
   
   try {
     const usersRef = collection(db, "users");
-    // Firestore ищет только точное совпадение по email
     const q = query(usersRef, where("email", "==", searchTerm.trim()));
     const querySnapshot = await getDocs(q);
     
@@ -95,7 +100,7 @@ async function searchUsers(searchTerm) {
 
     querySnapshot.forEach((doc) => {
       const userData = doc.data();
-      if (userData.uid === currentUser.uid) return; // Не показываем себя
+      if (userData.uid === currentUser.uid) return;
 
       const div = document.createElement('div');
       div.className = 'user-result';
@@ -123,7 +128,7 @@ async function startChatWithUser(otherUser) {
   
   await setDoc(chatRef, {
     participants: [currentUser.uid, otherUser.uid],
-    participantsNames: [currentUser.displayName || "Я", otherUser.name],
+    participantsNames: [document.getElementById('my-name').textContent, otherUser.name],
     lastMessage: "Чат создан",
     updatedAt: serverTimestamp()
   }, { merge: true });
@@ -195,16 +200,16 @@ async function sendMessage(text) {
 }
 
 // ==========================================
-// 7. ВСЯ ЛОГИКА ИНТЕРФЕЙСА (КНОПКИ)
+// 7. ЛОГИКА ИНТЕРФЕЙСА
 // ==========================================
 document.addEventListener('DOMContentLoaded', () => {
   
-  // Проверка авторизации при загрузке
+  // ВАЖНО: Теперь мы НЕ пускаем в чат автоматически, если ты не нажал "Войти" в этой сессии
+  // Но Firebase все равно восстанавливает сессию. Мы просто проверяем имя.
   onAuthStateChanged(auth, async (user) => {
-    if (user) {
+    if (user && user.emailVerified) {
       currentUser = user;
       
-      // Подтягиваем имя пользователя из базы
       const userDoc = await getDoc(doc(db, "users", user.uid));
       if (userDoc.exists()) {
         document.getElementById('my-name').textContent = userDoc.data().name;
@@ -212,8 +217,11 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('prof-email').value = userDoc.data().email;
       }
       
+      // Если пользователь уже был залогинен ранее, показываем чат
+      // (если хочешь, чтобы всегда показывался экран входа при обновлении страницы - убери эти 2 строки)
       document.getElementById('auth-screen').style.display = 'none';
       document.getElementById('chat-screen').classList.add('active');
+      
     } else {
       currentUser = null;
       document.getElementById('auth-screen').style.display = 'flex';
@@ -221,7 +229,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // --- КНОПКА РЕГИСТРАЦИИ ---
+  // Кнопка РЕГИСТРАЦИИ
   document.querySelector('#register-form .btn-primary').addEventListener('click', async (e) => {
     e.preventDefault();
     const name = document.getElementById('reg-name').value;
@@ -230,46 +238,51 @@ document.addEventListener('DOMContentLoaded', () => {
     if (name && email && pass) await registerUser(name, email, pass);
   });
 
-  // --- КНОПКА ВХОДА ---
+  // Кнопка ВХОДА
   document.querySelector('#login-form .btn-primary').addEventListener('click', async (e) => {
     e.preventDefault();
     const email = document.getElementById('login-email').value;
     const pass = document.getElementById('login-pass').value;
-    if (email && pass) await loginUser(email, pass);
+    if (email && pass) {
+       const success = await loginUser(email, pass);
+       if (success) {
+         document.getElementById('auth-screen').style.display = 'none';
+         document.getElementById('chat-screen').classList.add('active');
+       }
+    }
   });
 
-  // --- КНОПКА ПОИСКА (ЛУПА) ---
+  // Кнопка ПОИСКА (ЛУПА)
   document.getElementById('open-new-chat-btn').addEventListener('click', () => {
     document.getElementById('user-search').value = '';
     document.getElementById('user-results').innerHTML = '';
     document.getElementById('search-modal').classList.add('active');
   });
 
-  // Ввод в поиск
+  // Ввод в поиске
   document.getElementById('user-search').addEventListener('input', (e) => {
     if (e.target.value.length > 3) {
       searchUsers(e.target.value);
     }
   });
 
-  // --- КНОПКА НАСТРОЕК (ШЕСТЕРЕНКА) ---
+  // Кнопка НАСТРОЕК (ШЕСТЕРЕНКА)
   document.getElementById('open-profile-btn').addEventListener('click', () => {
     document.getElementById('profile-modal').classList.add('active');
   });
 
-  // --- КНОПКА СОЗДАНИЯ ГРУППЫ (ПОКА ЗАГЛУШКА) ---
+  // Кнопка ГРУППЫ (заглушка)
   document.getElementById('open-new-group-btn').addEventListener('click', () => {
-    alert("Создание групп появится в следующем обновлении! Пока общайтесь 1 на 1.");
+    alert("Создание групп скоро появится!");
   });
 
-  // --- ОТПРАВКА СООБЩЕНИЯ ---
+  // Отправка сообщения
   document.getElementById('send-btn').addEventListener('click', () => {
     const input = document.getElementById('msg-input');
     sendMessage(input.value);
     input.value = '';
   });
 
-  // Отправка по Enter
   document.getElementById('msg-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -279,14 +292,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // --- ВЫХОД ИЗ АККАУНТА ---
+  // Кнопка ВЫХОДА
   document.getElementById('logout-btn').addEventListener('click', async () => {
     await signOut(auth);
     if (unsubscribeMessages) unsubscribeMessages();
     activeChatId = null;
+    document.getElementById('auth-screen').style.display = 'flex';
+    document.getElementById('chat-screen').classList.remove('active');
   });
 
-  // --- ЗАКРЫТИЕ ВСЕХ МОДАЛОК (КРЕСТИКИ) ---
+  // Закрытие модалок
   document.querySelectorAll('.modal-close').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.target.closest('.modal').classList.remove('active');
@@ -295,7 +310,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
 });
 
-// Вспомогательная функция для закрытия модалок по клику на фон
 function closeModal(id) {
   document.getElementById(id).classList.remove('active');
 }
