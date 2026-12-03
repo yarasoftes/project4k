@@ -25,6 +25,7 @@ import {
 let currentUser = null;
 let activeChatId = null;
 let unsubscribeMessages = null;
+let unsubscribeChats = null; // Для отписки от списка чатов
 
 // ==========================================
 // 1. РЕГИСТРАЦИЯ
@@ -34,10 +35,13 @@ async function registerUser(name, email, password) {
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const user = userCredential.user;
     
+    // Сохраняем юзера, сразу ставим статус false (пока не вошел)
     await setDoc(doc(db, "users", user.uid), {
       uid: user.uid,
       name: name,
       email: email,
+      isOnline: false,
+      lastSeen: serverTimestamp(),
       createdAt: serverTimestamp()
     });
 
@@ -72,7 +76,31 @@ async function loginUser(email, password) {
 }
 
 // ==========================================
-// 3. ЗАГРУЗКА СПИСКА ЧАТОВ
+// 3. УПРАВЛЕНИЕ СТАТУСОМ (ONLINE/OFFLINE)
+// ==========================================
+function setupPresence(userId) {
+  const userStatusRef = doc(db, "users", userId);
+
+  // Этот код срабатывает, когда пользователь закрывает вкладку или теряет сеть
+  // (Firebase делает это автоматически на своей стороне)
+  import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js").then(({ onDisconnect }) => {
+      onDisconnect(userStatusRef).set({
+          isOnline: false,
+          lastSeen: serverTimestamp()
+      }).then(() => {
+          console.log("Слушатель отключения установлен.");
+      });
+  });
+
+  // Как только вошел - ставим статус "В сети"
+  setDoc(userStatusRef, {
+    isOnline: true,
+    lastSeen: serverTimestamp()
+  }, { merge: true });
+}
+
+// ==========================================
+// 4. ЗАГРУЗКА СПИСКА ЧАТОВ (С реальным временем)
 // ==========================================
 function loadUserChats() {
   if (!currentUser) return;
@@ -80,12 +108,12 @@ function loadUserChats() {
   const chatList = document.getElementById('chat-list');
   chatList.innerHTML = '<li style="padding:20px; text-align:center; color:var(--muted);">Загрузка чатов...</li>';
 
+  if (unsubscribeChats) unsubscribeChats();
+
   const chatsRef = collection(db, "chats");
-  // Ищем чаты, где текущий пользователь есть в массиве participants
   const q = query(chatsRef, where("participants", "array-contains", currentUser.uid));
   
-  // Используем onSnapshot для автообновления списка при новых сообщениях
-  onSnapshot(q, (snapshot) => {
+  unsubscribeChats = onSnapshot(q, (snapshot) => {
     chatList.innerHTML = '';
     
     if (snapshot.empty) {
@@ -93,7 +121,6 @@ function loadUserChats() {
       return;
     }
 
-    // Сортируем чаты по времени обновления (сначала новые)
     const sortedDocs = snapshot.docs.sort((a, b) => {
       const timeA = a.data().updatedAt?.toMillis() || 0;
       const timeB = b.data().updatedAt?.toMillis() || 0;
@@ -104,29 +131,39 @@ function loadUserChats() {
       const chatData = doc.data();
       const chatId = doc.id;
       
-      // Определяем имя собеседника
       let chatName = "Чат";
+      let otherUid = null;
       
       if (chatData.participants.length === 2) {
-        // Для личных чатов берем имя второго участника
-        const otherUid = chatData.participants.find(id => id !== currentUser.uid);
-        // Ищем имя в массиве participantsNames (которое мы сохранили при создании)
+        otherUid = chatData.participants.find(id => id !== currentUser.uid);
         if (chatData.participantsNames) {
-             // Берем имя, которое не совпадает с нашим (костыль, но работает)
-             // В идеале нужно запрашивать документ из коллекции users по otherUid
              const myName = document.getElementById('my-name').textContent;
              chatName = chatData.participantsNames.find(n => n !== myName) || "Собеседник";
         }
-      } else if (chatData.name) {
-        chatName = chatData.name; // Для групп (если добавим)
       }
 
       const li = document.createElement('li');
       li.className = 'chat-item';
       if (chatId === activeChatId) li.classList.add('active');
       
+      // Слушаем статус собеседника в реальном времени, чтобы менять зеленую точку
+      if (otherUid) {
+        onSnapshot(doc(db, "users", otherUid), (userSnap) => {
+          if (userSnap.exists()) {
+             const isOnline = userSnap.data().isOnline;
+             const dot = li.querySelector('.online-dot');
+             if (dot) {
+                 dot.style.display = isOnline ? 'block' : 'none';
+             }
+          }
+        });
+      }
+      
       li.innerHTML = `
-        <div class="item-avatar">👤</div>
+        <div class="item-avatar" style="position:relative;">
+            👤
+            <div class="online-dot" style="display:none; position:absolute; bottom:0; right:0; width:12px; height:12px; background:var(--green); border-radius:50%; border:2px solid #fff;"></div>
+        </div>
         <div class="item-body">
           <div class="item-name">${chatName}</div>
           <div class="item-last">${chatData.lastMessage || 'Нет сообщений'}</div>
@@ -134,10 +171,9 @@ function loadUserChats() {
       `;
       
       li.onclick = () => {
-        // Подсветка активного чата
         document.querySelectorAll('.chat-item').forEach(el => el.classList.remove('active'));
         li.classList.add('active');
-        openChatWindow(chatId, chatName);
+        openChatWindow(chatId, chatName, otherUid);
       };
       
       chatList.appendChild(li);
@@ -146,7 +182,7 @@ function loadUserChats() {
 }
 
 // ==========================================
-// 4. ПОИСК ЛЮДЕЙ
+// 5. ПОИСК ЛЮДЕЙ
 // ==========================================
 async function searchUsers(searchTerm) {
   const resultsBox = document.getElementById('user-results');
@@ -166,7 +202,7 @@ async function searchUsers(searchTerm) {
 
     querySnapshot.forEach((doc) => {
       const userData = doc.data();
-      if (userData.uid === currentUser.uid) return; // Не показываем себя
+      if (userData.uid === currentUser.uid) return;
 
       const div = document.createElement('div');
       div.className = 'user-result';
@@ -186,14 +222,11 @@ async function searchUsers(searchTerm) {
 }
 
 // ==========================================
-// 5. СОЗДАНИЕ ЧАТА
+// 6. СОЗДАНИЕ ЧАТА
 // ==========================================
 async function startChatWithUser(otherUser) {
-  // Создаем уникальный ID для чата (сортируем UID, чтобы не было дублей)
   const chatId = [currentUser.uid, otherUser.uid].sort().join("_");
   const chatRef = doc(db, "chats", chatId);
-  
-  // Получаем наше имя для сохранения в названии чата
   const myName = document.getElementById('my-name').textContent;
 
   await setDoc(chatRef, {
@@ -201,22 +234,39 @@ async function startChatWithUser(otherUser) {
     participantsNames: [myName, otherUser.name],
     lastMessage: "Чат создан",
     updatedAt: serverTimestamp()
-  }, { merge: true }); // merge:true важно, чтобы не перезаписывать историю сообщений!
+  }, { merge: true });
 
   closeModal('search-modal');
-  openChatWindow(chatId, otherUser.name);
+  openChatWindow(chatId, otherUser.name, otherUser.uid);
 }
 
 // ==========================================
-// 6. ОКНО ЧАТА (СООБЩЕНИЯ)
+// 7. ОКНО ЧАТА
 // ==========================================
-function openChatWindow(chatId, chatName) {
+function openChatWindow(chatId, chatName, otherUid) {
   activeChatId = chatId;
   
   document.getElementById('chat-header').style.display = 'flex';
   document.getElementById('input-row').style.display = 'flex';
   document.getElementById('chat-title').textContent = chatName;
   document.getElementById('messages').innerHTML = '';
+
+  // Обновляем статус в шапке чата
+  if (otherUid) {
+      onSnapshot(doc(db, "users", otherUid), (userSnap) => {
+          if (userSnap.exists()) {
+              const data = userSnap.data();
+              const subtitle = document.getElementById('chat-subtitle');
+              if (data.isOnline) {
+                  subtitle.textContent = "В сети";
+                  subtitle.style.color = "var(--green)";
+              } else {
+                  subtitle.textContent = "Не в сети";
+                  subtitle.style.color = "var(--muted)";
+              }
+          }
+      });
+  }
 
   if (unsubscribeMessages) unsubscribeMessages();
 
@@ -247,7 +297,7 @@ function openChatWindow(chatId, chatName) {
 }
 
 // ==========================================
-// 7. ОТПРАВКА СООБЩЕНИЙ
+// 8. ОТПРАВКА СООБЩЕНИЙ
 // ==========================================
 async function sendMessage(text) {
   if (!text || !activeChatId) return;
@@ -259,7 +309,6 @@ async function sendMessage(text) {
       createdAt: serverTimestamp()
     });
 
-    // Обновляем последнее сообщение в чате
     await setDoc(doc(db, "chats", activeChatId), {
       lastMessage: text,
       updatedAt: serverTimestamp()
@@ -271,13 +320,16 @@ async function sendMessage(text) {
 }
 
 // ==========================================
-// 8. ИНТЕРФЕЙС И СОБЫТИЯ
+// 9. ИНТЕРФЕЙС И СОБЫТИЯ
 // ==========================================
 document.addEventListener('DOMContentLoaded', () => {
   
   onAuthStateChanged(auth, async (user) => {
     if (user && user.emailVerified) {
       currentUser = user;
+      
+      // Включаем статус "В сети"
+      setupPresence(user.uid);
       
       const userDoc = await getDoc(doc(db, "users", user.uid));
       if (userDoc.exists()) {
@@ -289,7 +341,6 @@ document.addEventListener('DOMContentLoaded', () => {
       document.getElementById('auth-screen').style.display = 'none';
       document.getElementById('chat-screen').classList.add('active');
       
-      // Загружаем чаты при входе
       loadUserChats();
       
     } else {
@@ -299,7 +350,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Регистрация
+  // ... (Остальные обработчики кнопок остаются такими же, как в прошлом коде)
   document.querySelector('#register-form .btn-primary').addEventListener('click', async (e) => {
     e.preventDefault();
     const name = document.getElementById('reg-name').value;
@@ -308,7 +359,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (name && email && pass) await registerUser(name, email, pass);
   });
 
-  // Вход
   document.querySelector('#login-form .btn-primary').addEventListener('click', async (e) => {
     e.preventDefault();
     const email = document.getElementById('login-email').value;
@@ -316,7 +366,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (email && pass) await loginUser(email, pass);
   });
 
-  // Поиск
   document.getElementById('open-new-chat-btn').addEventListener('click', () => {
     document.getElementById('user-search').value = '';
     document.getElementById('user-results').innerHTML = '';
@@ -329,12 +378,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Профиль (заглушка)
   document.getElementById('open-profile-btn').addEventListener('click', () => {
     document.getElementById('profile-modal').classList.add('active');
   });
 
-  // Отправка сообщения
   document.getElementById('send-btn').addEventListener('click', () => {
     const input = document.getElementById('msg-input');
     sendMessage(input.value);
@@ -350,16 +397,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Выход
   document.getElementById('logout-btn').addEventListener('click', async () => {
+    // При выходе вручную ставим статус "не в сети"
+    if (currentUser) {
+        await setDoc(doc(db, "users", currentUser.uid), {
+            isOnline: false,
+            lastSeen: serverTimestamp()
+        }, { merge: true });
+    }
     await signOut(auth);
     if (unsubscribeMessages) unsubscribeMessages();
+    if (unsubscribeChats) unsubscribeChats();
     activeChatId = null;
     document.getElementById('auth-screen').style.display = 'flex';
     document.getElementById('chat-screen').classList.remove('active');
   });
 
-  // Закрытие модалок
   document.querySelectorAll('.modal-close').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.target.closest('.modal').classList.remove('active');
